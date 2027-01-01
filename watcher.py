@@ -2,7 +2,8 @@ import os
 import re
 import asyncio
 import logging
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
@@ -375,10 +376,10 @@ async def build_chat_card(
         humans_count = max(0, total_members - bots_count)
         bots_list_str = "\n".join(bot_names) if bot_names else "• нет"
 
-        msk_tz = timezone(timedelta(hours=3))
-        now_str = datetime.now(msk_tz).strftime("%H:%M:%S")
-        updated_line = f"\n\n🕒 <i>Обновлено: {now_str} МСК</i>" if show_updated_time else ""
-
+        prague_tz = ZoneInfo("Europe/Prague")
+        now_str = datetime.now(prague_tz).strftime("%H:%M:%S")
+        updated_line = f"\n\n🕒 <i>Обновлено: {now_str} (Прага)</i>" if show_updated_time else ""
+        
         text = (
             f"📍 <b>Чат: {title}</b>\n"
             f"🆔 ID чата: <code>{chat_id}</code>\n\n"
