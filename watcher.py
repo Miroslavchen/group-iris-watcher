@@ -2,12 +2,16 @@ import os
 import re
 import asyncio
 import logging
+from datetime import datetime, timezone, timedelta
 import asyncpg
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import Message, CallbackQuery, ChatMemberUpdated
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
 
 logging.basicConfig(level=logging.INFO)
 
@@ -20,6 +24,10 @@ DEV_IDS = [
 ]
 
 pool: asyncpg.Pool | None = None
+
+
+class WatcherStates(StatesGroup):
+    waiting_bot_id = State()
 
 
 async def health_check(request):
@@ -89,7 +97,9 @@ async def has_access(user_id: int) -> bool:
         return role in ("dev", "owner")
 
 
-async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str) -> set[int]:
+async def sync_chat_info(
+    bot: Bot, chat_id: int, chat_title: str, verify_members: bool = False
+) -> set[int]:
     if not pool:
         return {bot.id}
 
@@ -109,7 +119,6 @@ async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str) -> set[int]:
         if existing_bots:
             bot_ids.update(existing_bots)
 
-        # Дополнительно проверяем всех ботов по последним событиям входа/выхода
         ev_rows = await conn.fetch(
             """
             SELECT DISTINCT ON (user_id) user_id, event_type
@@ -125,6 +134,24 @@ async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str) -> set[int]:
             elif r["event_type"] == "leave" and r["user_id"] != bot.id:
                 bot_ids.discard(r["user_id"])
 
+        if verify_members:
+            verified_bots = {bot.id}
+            for bid in list(bot_ids):
+                if bid == bot.id:
+                    continue
+                try:
+                    m = await bot.get_chat_member(chat_id, bid)
+                    if m.user.is_bot and m.status in (
+                        "member",
+                        "administrator",
+                        "creator",
+                        "restricted",
+                    ):
+                        verified_bots.add(bid)
+                except Exception:
+                    pass
+            bot_ids = verified_bots
+
         await conn.execute(
             """
             INSERT INTO tracked_chats (chat_id, title, known_bot_ids, updated_at)
@@ -139,6 +166,7 @@ async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str) -> set[int]:
             list(bot_ids),
         )
     return bot_ids
+
 def parse_mod_command(text: str) -> tuple[str, str] | None:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
@@ -231,8 +259,17 @@ def watcher_menu_kb():
     return kb.as_markup()
 
 
+async def safe_edit(message: Message, text: str, reply_markup=None):
+    try:
+        await message.edit_text(text, reply_markup=reply_markup, parse_mode="HTML")
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e).lower():
+            raise
+
+
 @dp.message(CommandStart(), F.chat.type == "private")
-async def cmd_watcher_start(message: Message):
+async def cmd_watcher_start(message: Message, state: FSMContext):
+    await state.clear()
     if not await has_access(message.from_user.id):
         await message.answer(
             "🔒 Доступ к панели Надзирателя разрешён только <b>Владельцу</b> и <b>Разработчику</b>.",
@@ -249,20 +286,22 @@ async def cmd_watcher_start(message: Message):
 
 
 @dp.callback_query(F.data == "w_menu")
-async def cb_w_menu(callback: CallbackQuery):
+async def cb_w_menu(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     if not await has_access(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
-    await callback.message.edit_text(
+    await safe_edit(
+        callback.message,
         "👁 <b>Панель Надзирателя чатов</b>\n\nВыберите раздел:",
         reply_markup=watcher_menu_kb(),
-        parse_mode="HTML",
     )
     await callback.answer()
 
 
 @dp.callback_query(F.data == "w_chats")
-async def cb_w_chats(callback: CallbackQuery):
+async def cb_w_chats(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
     if not await has_access(callback.from_user.id):
         await callback.answer("Нет доступа.", show_alert=True)
         return
@@ -273,11 +312,11 @@ async def cb_w_chats(callback: CallbackQuery):
     if not chats:
         kb = InlineKeyboardBuilder()
         kb.button(text="🔙 В меню", callback_data="w_menu")
-        await callback.message.edit_text(
+        await safe_edit(
+            callback.message,
             "💬 <b>Список чатов пуст</b>\n\n"
             "Добавьте меня администратором в группу и напишите там любое сообщение, чтобы чат появился здесь.",
             reply_markup=kb.as_markup(),
-            parse_mode="HTML",
         )
         await callback.answer()
         return
@@ -291,13 +330,16 @@ async def cb_w_chats(callback: CallbackQuery):
     kb.button(text="🔙 В меню", callback_data="w_menu")
     kb.adjust(1)
 
-    await callback.message.edit_text(
+    await safe_edit(
+        callback.message,
         "💬 <b>Выберите чат для просмотра статистики и истории:</b>",
         reply_markup=kb.as_markup(),
-        parse_mode="HTML",
     )
     await callback.answer()
-async def build_chat_card(bot: Bot, chat_id: int, show_updated_time: bool = False) -> tuple[str, any]:
+
+async def build_chat_card(
+    bot: Bot, chat_id: int, show_updated_time: bool = False
+) -> tuple[str, any]:
     async with pool.acquire() as conn:
         chat_row = await conn.fetchrow(
             "SELECT * FROM tracked_chats WHERE chat_id = $1;", chat_id
@@ -333,8 +375,9 @@ async def build_chat_card(bot: Bot, chat_id: int, show_updated_time: bool = Fals
         humans_count = max(0, total_members - bots_count)
         bots_list_str = "\n".join(bot_names) if bot_names else "• нет"
 
-        now_str = datetime.now().strftime("%H:%M:%S")
-        updated_line = f"\n\n🕒 <i>Обновлено: {now_str}</i>" if show_updated_time else ""
+        msk_tz = timezone(timedelta(hours=3))
+        now_str = datetime.now(msk_tz).strftime("%H:%M:%S")
+        updated_line = f"\n\n🕒 <i>Обновлено: {now_str} МСК</i>" if show_updated_time else ""
 
         text = (
             f"📍 <b>Чат: {title}</b>\n"
@@ -385,6 +428,72 @@ async def cb_w_chat_refresh(callback: CallbackQuery, bot: Bot, state: FSMContext
     await safe_edit(callback.message, text, reply_markup=markup)
 
 
+@dp.callback_query(F.data.startswith("w_add_bot:"))
+async def cb_w_add_bot(callback: CallbackQuery, state: FSMContext):
+    if not await has_access(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+    chat_id = int(callback.data.split(":")[1])
+    await state.set_state(WatcherStates.waiting_bot_id)
+    await state.update_data(target_chat_id=chat_id)
+
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data=f"w_chat_card:{chat_id}")
+    await safe_edit(
+        callback.message,
+        "🤖 <b>Добавление бота в учёт чата</b>\n\n"
+        "Если в чате есть бот без прав админа (который зашёл раньше Надзирателя и ещё ничего не писал), "
+        "отправьте сюда его <b>числовой Telegram ID</b> (например, <code>707693258</code> для Iris).\n\n"
+        "<i>Бот автоматически проверит, есть ли этот ID в группе.</i>",
+        reply_markup=kb.as_markup(),
+    )
+    await callback.answer()
+
+
+@dp.message(WatcherStates.waiting_bot_id, F.chat.type == "private")
+async def proc_add_bot_id(message: Message, bot: Bot, state: FSMContext):
+    if not await has_access(message.from_user.id):
+        return
+    data = await state.get_data()
+    chat_id = data.get("target_chat_id")
+    raw = (message.text or "").strip()
+
+    if not raw.isdigit():
+        await message.answer("⚠️ Введите корректный числовой ID бота (только цифры).")
+        return
+
+    bot_id = int(raw)
+    try:
+        m = await bot.get_chat_member(chat_id, bot_id)
+        if not m.user.is_bot:
+            await message.answer("⚠️ Этот ID принадлежит обычному пользователю, а не боту.")
+            return
+        if m.status not in ("member", "administrator", "creator", "restricted"):
+            await message.answer("⚠️ Этого бота сейчас нет в данном чате.")
+            return
+
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE tracked_chats
+                SET known_bot_ids = array_append(known_bot_ids, $1)
+                WHERE chat_id = $2 AND NOT ($1 = ANY(known_bot_ids));
+                """,
+                bot_id,
+                chat_id,
+            )
+        await state.clear()
+        text, markup = await build_chat_card(bot, chat_id, show_updated_time=True)
+        await message.answer(
+            f"✅ Бот <b>{m.user.full_name}</b> добавлен в подсчёт!\n\n{text}",
+            reply_markup=markup,
+            parse_mode="HTML",
+        )
+    except Exception:
+        await message.answer(
+            "⚠️ Не удалось найти бота с таким ID в этом чате. Проверьте ID и попробуйте снова."
+        )
+
 @dp.callback_query(F.data.startswith("w_chat_ev:"))
 async def cb_w_chat_events(callback: CallbackQuery):
     if not await has_access(callback.from_user.id):
@@ -419,9 +528,7 @@ async def cb_w_chat_events(callback: CallbackQuery):
     kb.button(text="🔙 Назад к статистике чата", callback_data=f"w_chat_card:{chat_id}")
     kb.adjust(1)
 
-    await callback.message.edit_text(
-        text[:4000], reply_markup=kb.as_markup(), parse_mode="HTML"
-    )
+    await safe_edit(callback.message, text[:4000], reply_markup=kb.as_markup())
     await callback.answer()
 
 
@@ -458,9 +565,7 @@ async def cb_w_events_all(callback: CallbackQuery):
         text = "\n".join(lines)
     kb = InlineKeyboardBuilder()
     kb.button(text="🔙 В меню", callback_data="w_menu")
-    await callback.message.edit_text(
-        text[:4000], reply_markup=kb.as_markup(), parse_mode="HTML"
-    )
+    await safe_edit(callback.message, text[:4000], reply_markup=kb.as_markup())
     await callback.answer()
 
 
@@ -484,17 +589,16 @@ async def cb_w_punish(callback: CallbackQuery):
         text = "\n".join(lines)
     kb = InlineKeyboardBuilder()
     kb.button(text="🔙 В меню", callback_data="w_menu")
-    await callback.message.edit_text(
-        text[:4000], reply_markup=kb.as_markup(), parse_mode="HTML"
-    )
+    await safe_edit(callback.message, text[:4000], reply_markup=kb.as_markup())
     await callback.answer()
+
+
 async def record_member_event(
     bot: Bot, chat_id: int, chat_name: str, user, event_type: str
 ):
     if not pool or not user:
         return
     async with pool.acquire() as conn:
-        # Защита от дублей за последние 3 секунды (если сработали и new_chat_members, и chat_member)
         dup = await conn.fetchval(
             """
             SELECT id FROM chat_events
@@ -527,7 +631,6 @@ async def record_member_event(
 async def on_group_message(message: Message, bot: Bot):
     chat_name = message.chat.title or f"Чат {message.chat.id}"
 
-    # Перехват сервисных сообщений о входе/выходе (включая обычных ботов без прав админа)
     if message.new_chat_members:
         for member in message.new_chat_members:
             await record_member_event(bot, message.chat.id, chat_name, member, "join")
@@ -538,6 +641,26 @@ async def on_group_message(message: Message, bot: Bot):
             bot, message.chat.id, chat_name, message.left_chat_member, "leave"
         )
         return
+
+    if message.from_user and message.from_user.is_bot and pool:
+        async with pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO tracked_chats (chat_id, title, known_bot_ids, updated_at)
+                VALUES ($1, $2, ARRAY[$3::BIGINT], NOW())
+                ON CONFLICT (chat_id) DO UPDATE SET
+                    title = EXCLUDED.title,
+                    known_bot_ids = CASE
+                        WHEN NOT ($3 = ANY(tracked_chats.known_bot_ids))
+                        THEN array_append(tracked_chats.known_bot_ids, $3)
+                        ELSE tracked_chats.known_bot_ids
+                    END,
+                    updated_at = NOW();
+                """,
+                message.chat.id,
+                chat_name,
+                message.from_user.id,
+            )
 
     await sync_chat_info(bot, message.chat.id, chat_name)
 
