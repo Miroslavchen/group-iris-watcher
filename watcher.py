@@ -26,33 +26,52 @@ async def start_web_server():
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
-def detect_punishment_type(text: str) -> str | None:
+def parse_iris_punishment(text: str) -> tuple[str, str] | None:
+    """Разбирает ответ Iris и возвращает (Тип наказания, Причина и модератор)."""
     low = text.lower()
-    if any(w in low for w in ("размут", "разбан", "снят варн", "снято предупреждение", "снять варн")):
-        return None
-    if any(w in low for w in ("варн", "предупреждение", "предупреждён", "предупрежден", "warn")):
-        return "⚠️ Варн"
-    if any(w in low for w in ("мут", "обеззвучен", "лишён права слова", "лишен права слова", "mute")):
-        return "🔇 Мут"
-    if any(w in low for w in ("бан", "заблокирован", "исключён из чата", "исключен из чата", "ban")):
-        return "⛔ Бан"
-    if any(w in low for w in ("кик", "выгнан", "kick")):
-        return "👢 Кик"
-    return None
 
-def extract_reason_and_details(text: str) -> str:
-    """Выделяет причину наказания из текста сообщения Iris или админа."""
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    for line in lines:
-        m = re.search(r"(?:причина|reason)\s*[:\-]\s*(.+)", line, re.IGNORECASE)
-        if m:
-            return f"Причина: {m.group(1).strip()} | Полный текст: {' '.join(lines)[:250]}"
-    return " ".join(lines)[:350]
+    # Игнорируем снятие наказаний
+    if any(w in low for w in ("размут", "разбан", "снят варн", "снято предупреждение", "снять варн", "возвращено право слова")):
+        return None
+
+    p_type = None
+
+    # 1. Варн / Предупреждение
+    if "получает предупреждение" in low or "выдано предупреждение" in low or "варн" in low:
+        cnt = re.search(r"\((\d+/\d+)\)", text)
+        p_type = f"⚠️ Варн ({cnt.group(1)})" if cnt else "⚠️ Варн"
+
+    # 2. Мут / Лишение права слова
+    elif any(w in low for w in ("лишается права слова", "лишен права слова", "лишён права слова", "обеззвучен", "мут")):
+        dur = re.search(r"на\s+([^\n]+)", text, re.IGNORECASE)
+        p_type = f"🔇 Мут (на {dur.group(1).strip()})" if dur else "🔇 Мут"
+
+    # 3. Бан / Исключение
+    elif any(w in low for w in ("заблокирован", "исключён из чата", "исключен из чата", "бан")):
+        p_type = "⛔ Бан"
+
+    # 4. Кик
+    elif "кикнут" in low or "выгнан" in low:
+        p_type = "👢 Кик"
+
+    if not p_type:
+        return None
+
+    # Вытаскиваем причину (строка "Причина: ...")
+    reason_m = re.search(r"причина\s*:\s*(.+)", text, re.IGNORECASE)
+    reason = reason_m.group(1).strip() if reason_m else "Не указана"
+
+    # Вытаскиваем модератора (строка "Модератор: ...")
+    mod_m = re.search(r"модератор\s*:\s*(.+)", text, re.IGNORECASE)
+    mod_name = mod_m.group(1).strip() if mod_m else "Неизвестно"
+
+    details = f"Причина: {reason} | Выдал: {mod_name}"
+    return p_type, details
 
 def extract_target_user_id(message: Message) -> str | None:
     entities = message.entities or message.caption_entities or []
     for ent in entities:
-        if ent.type == "text_mention" and ent.user:
+        if ent.type == "text_mention" and ent.user and not ent.user.is_bot:
             return str(ent.user.id)
         if ent.type == "text_link" and ent.url and "tg://user?id=" in ent.url:
             m = re.search(r"tg://user\?id=(\d+)", ent.url)
@@ -81,7 +100,6 @@ async def save_punishment_if_form_exists(
                 created_at TIMESTAMP DEFAULT NOW()
             );
         """)
-        # Безопасно добавляем колонку chat_title, если таблица была создана ранее
         await conn.execute("""
             ALTER TABLE punishments
             ADD COLUMN IF NOT EXISTS chat_title TEXT DEFAULT 'Неизвестный чат';
@@ -103,12 +121,13 @@ async def save_punishment_if_form_exists(
             details[:400],
             chat_title or "Без названия",
         )
-        logging.info(f"Наказание ({p_type}) записано для анкеты #{form_id} в чате '{chat_title}'")
+        logging.info(f"Записано: {p_type} | {details} (Анкета #{form_id})")
 
 dp = Dispatcher()
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: Message):
+    # Слушаем только ответы ботов-модераторов (Iris и др.)
     if not message.from_user or not message.from_user.is_bot:
         return
 
@@ -116,18 +135,22 @@ async def on_group_message(message: Message):
     if not text:
         return
 
-    p_type = detect_punishment_type(text)
-    if not p_type:
+    parsed = parse_iris_punishment(text)
+    if not parsed:
         return
 
+    p_type, details = parsed
     target_id = extract_target_user_id(message)
     if target_id:
-        formatted_details = extract_reason_and_details(text)
         chat_name = message.chat.title or f"Чат {message.chat.id}"
-        await save_punishment_if_form_exists(target_id, p_type, formatted_details, chat_name)
+        await save_punishment_if_form_exists(target_id, p_type, details, chat_name)
 
 @dp.chat_member()
 async def on_chat_member_update(event: ChatMemberUpdated):
+    """Ловит ТОЛЬКО ручные баны/муты от людей (игнорирует действия ботов, чтобы не дублировать Iris)."""
+    if event.from_user and event.from_user.is_bot:
+        return
+
     new_st = event.new_chat_member.status
     old_st = event.old_chat_member.status
     target_user = event.new_chat_member.user
@@ -139,15 +162,15 @@ async def on_chat_member_update(event: ChatMemberUpdated):
     if new_st == "kicked" and old_st != "kicked":
         await save_punishment_if_form_exists(
             str(target_user.id),
-            "⛔ Бан (Telegram)",
-            f"Заблокирован в чате (выдал: {actor})",
+            "⛔ Бан (вручную)",
+            f"Выдал: {actor}",
             chat_name,
         )
     elif new_st == "restricted" and old_st == "member":
         await save_punishment_if_form_exists(
             str(target_user.id),
-            "🔇 Мут (Telegram)",
-            f"Ограничен в правах в чате (выдал: {actor})",
+            "🔇 Мут (вручную)",
+            f"Выдал: {actor}",
             chat_name,
         )
 
