@@ -297,6 +297,8 @@ async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
         total_members = await bot.get_chat_member_count(chat_id)
         admins = await bot.get_chat_administrators(chat_id)
         bot_ids = set(chat_row["known_bot_ids"] or []) if chat_row else set()
+        bot_ids.add(bot.id)
+
         for a in admins:
             if a.user.is_bot:
                 bot_ids.add(a.user.id)
