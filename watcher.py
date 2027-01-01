@@ -21,8 +21,10 @@ DEV_IDS = [
 
 pool: asyncpg.Pool | None = None
 
+
 async def health_check(request):
     return web.Response(text="Watcher is alive!")
+
 
 async def start_web_server():
     app = web.Application()
@@ -32,6 +34,7 @@ async def start_web_server():
     port = int(os.getenv("PORT", 8080))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
+
 
 async def init_watcher_tables():
     if not pool:
@@ -73,6 +76,7 @@ async def init_watcher_tables():
             );
         """)
 
+
 async def has_access(user_id: int) -> bool:
     if user_id in DEV_IDS:
         return True
@@ -84,17 +88,19 @@ async def has_access(user_id: int) -> bool:
         )
         return role in ("dev", "owner")
 
-async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str):
+
+async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str) -> set[int]:
     if not pool:
-        return
-    bot_ids = set()
+        return {bot.id}
+
+    bot_ids = {bot.id}
     try:
         admins = await bot.get_chat_administrators(chat_id)
         for adm in admins:
             if adm.user.is_bot:
                 bot_ids.add(adm.user.id)
-    except Exception:
-        pass
+    except Exception as e:
+        logging.warning(f"Не удалось получить админов чата {chat_id}: {e}")
 
     async with pool.acquire() as conn:
         existing_bots = await conn.fetchval(
@@ -102,6 +108,22 @@ async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str):
         )
         if existing_bots:
             bot_ids.update(existing_bots)
+
+        # Дополнительно проверяем всех ботов по последним событиям входа/выхода
+        ev_rows = await conn.fetch(
+            """
+            SELECT DISTINCT ON (user_id) user_id, event_type
+            FROM chat_events
+            WHERE chat_id = $1 AND is_bot = TRUE
+            ORDER BY user_id, id DESC;
+            """,
+            chat_id,
+        )
+        for r in ev_rows:
+            if r["event_type"] == "join":
+                bot_ids.add(r["user_id"])
+            elif r["event_type"] == "leave" and r["user_id"] != bot.id:
+                bot_ids.discard(r["user_id"])
 
         await conn.execute(
             """
@@ -116,6 +138,7 @@ async def sync_chat_info(bot: Bot, chat_id: int, chat_title: str):
             chat_title or f"Чат {chat_id}",
             list(bot_ids),
         )
+    return bot_ids
 def parse_mod_command(text: str) -> tuple[str, str] | None:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
@@ -151,6 +174,7 @@ def parse_mod_command(text: str) -> tuple[str, str] | None:
 
     return p_type, reason
 
+
 async def extract_target_id_from_command(message: Message) -> str | None:
     if message.reply_to_message and message.reply_to_message.from_user:
         if not message.reply_to_message.from_user.is_bot:
@@ -170,6 +194,7 @@ async def extract_target_id_from_command(message: Message) -> str | None:
                     if uid:
                         return str(uid)
     return None
+
 
 async def save_punishment_if_form_exists(
     tg_id: str, p_type: str, details: str, chat_title: str
@@ -193,7 +218,9 @@ async def save_punishment_if_form_exists(
             chat_title or "Без названия",
         )
 
+
 dp = Dispatcher()
+
 
 def watcher_menu_kb():
     kb = InlineKeyboardBuilder()
@@ -202,6 +229,7 @@ def watcher_menu_kb():
     kb.button(text="⚖️ Последние наказания", callback_data="w_punish")
     kb.adjust(1)
     return kb.as_markup()
+
 
 @dp.message(CommandStart(), F.chat.type == "private")
 async def cmd_watcher_start(message: Message):
@@ -219,6 +247,7 @@ async def cmd_watcher_start(message: Message):
         parse_mode="HTML",
     )
 
+
 @dp.callback_query(F.data == "w_menu")
 async def cb_w_menu(callback: CallbackQuery):
     if not await has_access(callback.from_user.id):
@@ -230,6 +259,8 @@ async def cb_w_menu(callback: CallbackQuery):
         parse_mode="HTML",
     )
     await callback.answer()
+
+
 @dp.callback_query(F.data == "w_chats")
 async def cb_w_chats(callback: CallbackQuery):
     if not await has_access(callback.from_user.id):
@@ -266,7 +297,6 @@ async def cb_w_chats(callback: CallbackQuery):
         parse_mode="HTML",
     )
     await callback.answer()
-
 @dp.callback_query(F.data.startswith("w_chat_card:"))
 async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
     if not await has_access(callback.from_user.id):
@@ -292,16 +322,9 @@ async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
         chat_obj = await bot.get_chat(chat_id)
         if chat_obj.title:
             title = chat_obj.title
-            await sync_chat_info(bot, chat_id, title)
 
+        bot_ids = await sync_chat_info(bot, chat_id, title)
         total_members = await bot.get_chat_member_count(chat_id)
-        admins = await bot.get_chat_administrators(chat_id)
-        bot_ids = set(chat_row["known_bot_ids"] or []) if chat_row else set()
-        bot_ids.add(bot.id)
-
-        for a in admins:
-            if a.user.is_bot:
-                bot_ids.add(a.user.id)
 
         bots_count = len(bot_ids)
         humans_count = max(0, total_members - bots_count)
@@ -328,6 +351,7 @@ async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
         text, reply_markup=kb.as_markup(), parse_mode="HTML"
     )
     await callback.answer()
+
 
 @dp.callback_query(F.data.startswith("w_chat_ev:"))
 async def cb_w_chat_events(callback: CallbackQuery):
@@ -367,6 +391,8 @@ async def cb_w_chat_events(callback: CallbackQuery):
         text[:4000], reply_markup=kb.as_markup(), parse_mode="HTML"
     )
     await callback.answer()
+
+
 @dp.callback_query(F.data.startswith("w_clr_ev:"))
 async def cb_w_clear_chat_events(callback: CallbackQuery):
     if not await has_access(callback.from_user.id):
@@ -377,6 +403,7 @@ async def cb_w_clear_chat_events(callback: CallbackQuery):
         await conn.execute("DELETE FROM chat_events WHERE chat_id = $1;", chat_id)
     await callback.answer("История этого чата очищена!")
     await cb_w_chat_events(callback)
+
 
 @dp.callback_query(F.data == "w_events_all")
 async def cb_w_events_all(callback: CallbackQuery):
@@ -404,6 +431,7 @@ async def cb_w_events_all(callback: CallbackQuery):
     )
     await callback.answer()
 
+
 @dp.callback_query(F.data == "w_punish")
 async def cb_w_punish(callback: CallbackQuery):
     if not await has_access(callback.from_user.id):
@@ -428,10 +456,57 @@ async def cb_w_punish(callback: CallbackQuery):
         text[:4000], reply_markup=kb.as_markup(), parse_mode="HTML"
     )
     await callback.answer()
+async def record_member_event(
+    bot: Bot, chat_id: int, chat_name: str, user, event_type: str
+):
+    if not pool or not user:
+        return
+    async with pool.acquire() as conn:
+        # Защита от дублей за последние 3 секунды (если сработали и new_chat_members, и chat_member)
+        dup = await conn.fetchval(
+            """
+            SELECT id FROM chat_events
+            WHERE chat_id = $1 AND user_id = $2 AND event_type = $3
+              AND created_at > NOW() - INTERVAL '3 seconds'
+            LIMIT 1;
+            """,
+            chat_id,
+            user.id,
+            event_type,
+        )
+        if not dup:
+            await conn.execute(
+                """
+                INSERT INTO chat_events (chat_id, chat_title, user_id, full_name, username, is_bot, event_type)
+                VALUES ($1, $2, $3, $4, $5, $6, $7);
+                """,
+                chat_id,
+                chat_name,
+                user.id,
+                user.full_name,
+                user.username,
+                user.is_bot,
+                event_type,
+            )
+    await sync_chat_info(bot, chat_id, chat_name)
+
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_group_message(message: Message, bot: Bot):
     chat_name = message.chat.title or f"Чат {message.chat.id}"
+
+    # Перехват сервисных сообщений о входе/выходе (включая обычных ботов без прав админа)
+    if message.new_chat_members:
+        for member in message.new_chat_members:
+            await record_member_event(bot, message.chat.id, chat_name, member, "join")
+        return
+
+    if message.left_chat_member:
+        await record_member_event(
+            bot, message.chat.id, chat_name, message.left_chat_member, "leave"
+        )
+        return
+
     await sync_chat_info(bot, message.chat.id, chat_name)
 
     if not message.from_user or message.from_user.is_bot or not message.text:
@@ -456,6 +531,16 @@ async def on_group_message(message: Message, bot: Bot):
     details = f"Причина: {reason} | Выдал: {message.from_user.full_name}"
     await save_punishment_if_form_exists(target_id, p_type, details, chat_name)
 
+
+@dp.my_chat_member()
+async def on_my_chat_member(event: ChatMemberUpdated, bot: Bot):
+    chat_id = event.chat.id
+    chat_name = event.chat.title or f"Чат {chat_id}"
+    new_st = event.new_chat_member.status
+    if new_st in ("member", "administrator", "creator"):
+        await sync_chat_info(bot, chat_id, chat_name)
+
+
 @dp.chat_member()
 async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot):
     chat_id = event.chat.id
@@ -468,45 +553,11 @@ async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot):
     is_in = new_st in ("member", "administrator", "creator", "restricted")
 
     if not was_in and is_in:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO chat_events (chat_id, chat_title, user_id, full_name, username, is_bot, event_type)
-                VALUES ($1, $2, $3, $4, $5, $6, 'join');
-                """,
-                chat_id,
-                chat_name,
-                target_user.id,
-                target_user.full_name,
-                target_user.username,
-                target_user.is_bot,
-            )
-            if target_user.is_bot:
-                await conn.execute(
-                    """
-                    UPDATE tracked_chats
-                    SET known_bot_ids = array_append(known_bot_ids, $1)
-                    WHERE chat_id = $2 AND NOT ($1 = ANY(known_bot_ids));
-                    """,
-                    target_user.id,
-                    chat_id,
-                )
+        await record_member_event(bot, chat_id, chat_name, target_user, "join")
     elif was_in and not is_in:
-        async with pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO chat_events (chat_id, chat_title, user_id, full_name, username, is_bot, event_type)
-                VALUES ($1, $2, $3, $4, $5, $6, 'leave');
-                """,
-                chat_id,
-                chat_name,
-                target_user.id,
-                target_user.full_name,
-                target_user.username,
-                target_user.is_bot,
-            )
-
-    await sync_chat_info(bot, chat_id, chat_name)
+        await record_member_event(bot, chat_id, chat_name, target_user, "leave")
+    else:
+        await sync_chat_info(bot, chat_id, chat_name)
 
     if target_user.is_bot or (event.from_user and event.from_user.is_bot):
         return
@@ -527,6 +578,7 @@ async def on_chat_member_update(event: ChatMemberUpdated, bot: Bot):
             chat_name,
         )
 
+
 async def main():
     global pool
     if not BOT_TOKEN or not DATABASE_URL:
@@ -541,11 +593,13 @@ async def main():
     try:
         await bot.delete_webhook(drop_pending_updates=True)
         await dp.start_polling(
-            bot, allowed_updates=["message", "chat_member", "callback_query"]
+            bot,
+            allowed_updates=["message", "chat_member", "my_chat_member", "callback_query"],
         )
     finally:
         await pool.close()
         await bot.session.close()
+
 
 if __name__ == "__main__":
     asyncio.run(main())
