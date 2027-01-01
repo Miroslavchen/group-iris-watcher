@@ -297,13 +297,7 @@ async def cb_w_chats(callback: CallbackQuery):
         parse_mode="HTML",
     )
     await callback.answer()
-@dp.callback_query(F.data.startswith("w_chat_card:"))
-async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
-    if not await has_access(callback.from_user.id):
-        await callback.answer("Нет доступа.", show_alert=True)
-        return
-
-    chat_id = int(callback.data.split(":")[1])
+async def build_chat_card(bot: Bot, chat_id: int, show_updated_time: bool = False) -> tuple[str, any]:
     async with pool.acquire() as conn:
         chat_row = await conn.fetchrow(
             "SELECT * FROM tracked_chats WHERE chat_id = $1;", chat_id
@@ -323,34 +317,72 @@ async def cb_w_chat_card(callback: CallbackQuery, bot: Bot):
         if chat_obj.title:
             title = chat_obj.title
 
-        bot_ids = await sync_chat_info(bot, chat_id, title)
+        bot_ids = await sync_chat_info(bot, chat_id, title, verify_members=True)
         total_members = await bot.get_chat_member_count(chat_id)
+
+        bot_names = []
+        for bid in sorted(bot_ids):
+            try:
+                m = await bot.get_chat_member(chat_id, bid)
+                uname = f" (@{m.user.username})" if m.user.username else ""
+                bot_names.append(f"• {m.user.full_name}{uname}")
+            except Exception:
+                bot_names.append(f"• ID <code>{bid}</code>")
 
         bots_count = len(bot_ids)
         humans_count = max(0, total_members - bots_count)
+        bots_list_str = "\n".join(bot_names) if bot_names else "• нет"
+
+        now_str = datetime.now().strftime("%H:%M:%S")
+        updated_line = f"\n\n🕒 <i>Обновлено: {now_str}</i>" if show_updated_time else ""
 
         text = (
             f"📍 <b>Чат: {title}</b>\n"
             f"🆔 ID чата: <code>{chat_id}</code>\n\n"
             f"👥 <b>Всего участников:</b> {total_members}\n"
             f"👤 <b>Живых людей:</b> {humans_count}\n"
-            f"🤖 <b>Ботов в чате:</b> {bots_count}\n\n"
+            f"🤖 <b>Ботов в чате:</b> {bots_count}\n"
+            f"{bots_list_str}\n\n"
             f"⏱ <b>За последние 24 часа:</b>\n"
             f"📥 Вошли: <b>{joins_24h}</b> | 📤 Вышли: <b>{leaves_24h}</b>"
+            f"{updated_line}"
         )
     except Exception:
         text = f"📍 <b>Чат: {title}</b>\n\n⚠️ <i>Не удалось получить актуальный счётчик.</i>"
 
     kb = InlineKeyboardBuilder()
     kb.button(text="🚪 История входов/выходов чата", callback_data=f"w_chat_ev:{chat_id}")
-    kb.button(text="🔄 Обновить счётчики", callback_data=f"w_chat_card:{chat_id}")
+    kb.button(text="🤖 Добавить бота по ID (если без прав)", callback_data=f"w_add_bot:{chat_id}")
+    kb.button(text="🔄 Обновить счётчики", callback_data=f"w_chat_refresh:{chat_id}")
     kb.button(text="🔙 К списку чатов", callback_data="w_chats")
     kb.adjust(1)
+    return text, kb.as_markup()
 
-    await callback.message.edit_text(
-        text, reply_markup=kb.as_markup(), parse_mode="HTML"
-    )
+
+@dp.callback_query(F.data.startswith("w_chat_card:"))
+async def cb_w_chat_card(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await state.clear()
+    if not await has_access(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    chat_id = int(callback.data.split(":")[1])
+    text, markup = await build_chat_card(bot, chat_id, show_updated_time=False)
+    await safe_edit(callback.message, text, reply_markup=markup)
     await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("w_chat_refresh:"))
+async def cb_w_chat_refresh(callback: CallbackQuery, bot: Bot, state: FSMContext):
+    await state.clear()
+    if not await has_access(callback.from_user.id):
+        await callback.answer("Нет доступа.", show_alert=True)
+        return
+
+    await callback.answer("⏳ Обновляю данные чата...")
+    chat_id = int(callback.data.split(":")[1])
+    text, markup = await build_chat_card(bot, chat_id, show_updated_time=True)
+    await safe_edit(callback.message, text, reply_markup=markup)
 
 
 @dp.callback_query(F.data.startswith("w_chat_ev:"))
