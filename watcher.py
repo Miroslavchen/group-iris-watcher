@@ -28,17 +28,26 @@ async def start_web_server():
 
 def detect_punishment_type(text: str) -> str | None:
     low = text.lower()
-    if any(w in low for w in ("размут", "разбан", "снят варн", "снято предупреждение")):
+    if any(w in low for w in ("размут", "разбан", "снят варн", "снято предупреждение", "снять варн")):
         return None
+    if any(w in low for w in ("варн", "предупреждение", "предупреждён", "предупрежден", "warn")):
+        return "⚠️ Варн"
     if any(w in low for w in ("мут", "обеззвучен", "лишён права слова", "лишен права слова", "mute")):
         return "🔇 Мут"
     if any(w in low for w in ("бан", "заблокирован", "исключён из чата", "исключен из чата", "ban")):
         return "⛔ Бан"
-    if any(w in low for w in ("варн", "предупреждение", "warn")):
-        return "⚠️ Варн"
     if any(w in low for w in ("кик", "выгнан", "kick")):
         return "👢 Кик"
     return None
+
+def extract_reason_and_details(text: str) -> str:
+    """Выделяет причину наказания из текста сообщения Iris или админа."""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        m = re.search(r"(?:причина|reason)\s*[:\-]\s*(.+)", line, re.IGNORECASE)
+        if m:
+            return f"Причина: {m.group(1).strip()} | Полный текст: {' '.join(lines)[:250]}"
+    return " ".join(lines)[:350]
 
 def extract_target_user_id(message: Message) -> str | None:
     entities = message.entities or message.caption_entities or []
@@ -56,7 +65,9 @@ def extract_target_user_id(message: Message) -> str | None:
 
     return None
 
-async def save_punishment_if_form_exists(tg_id: str, p_type: str, details: str):
+async def save_punishment_if_form_exists(
+    tg_id: str, p_type: str, details: str, chat_title: str
+):
     if not pool:
         return
     async with pool.acquire() as conn:
@@ -66,26 +77,33 @@ async def save_punishment_if_form_exists(tg_id: str, p_type: str, details: str):
                 target_tg_id TEXT NOT NULL,
                 punish_type TEXT NOT NULL,
                 details TEXT NOT NULL,
+                chat_title TEXT DEFAULT 'Неизвестный чат',
                 created_at TIMESTAMP DEFAULT NOW()
             );
         """)
+        # Безопасно добавляем колонку chat_title, если таблица была создана ранее
+        await conn.execute("""
+            ALTER TABLE punishments
+            ADD COLUMN IF NOT EXISTS chat_title TEXT DEFAULT 'Неизвестный чат';
+        """)
+
         form_id = await conn.fetchval(
             "SELECT id FROM forms WHERE target_tg_id = $1 LIMIT 1;", str(tg_id)
         )
         if not form_id:
             return
 
-        clean_details = details.strip().replace("\n", " ")[:350]
         await conn.execute(
             """
-            INSERT INTO punishments (target_tg_id, punish_type, details)
-            VALUES ($1, $2, $3);
+            INSERT INTO punishments (target_tg_id, punish_type, details, chat_title)
+            VALUES ($1, $2, $3, $4);
             """,
             str(tg_id),
             p_type,
-            clean_details,
+            details[:400],
+            chat_title or "Без названия",
         )
-        logging.info(f"Записано наказание ({p_type}) для анкеты #{form_id} (TG ID {tg_id})")
+        logging.info(f"Наказание ({p_type}) записано для анкеты #{form_id} в чате '{chat_title}'")
 
 dp = Dispatcher()
 
@@ -104,7 +122,9 @@ async def on_group_message(message: Message):
 
     target_id = extract_target_user_id(message)
     if target_id:
-        await save_punishment_if_form_exists(target_id, p_type, text)
+        formatted_details = extract_reason_and_details(text)
+        chat_name = message.chat.title or f"Чат {message.chat.id}"
+        await save_punishment_if_form_exists(target_id, p_type, formatted_details, chat_name)
 
 @dp.chat_member()
 async def on_chat_member_update(event: ChatMemberUpdated):
@@ -115,17 +135,20 @@ async def on_chat_member_update(event: ChatMemberUpdated):
         return
 
     actor = event.from_user.full_name if event.from_user else "Администратор"
+    chat_name = event.chat.title or f"Чат {event.chat.id}"
     if new_st == "kicked" and old_st != "kicked":
         await save_punishment_if_form_exists(
             str(target_user.id),
             "⛔ Бан (Telegram)",
             f"Заблокирован в чате (выдал: {actor})",
+            chat_name,
         )
     elif new_st == "restricted" and old_st == "member":
         await save_punishment_if_form_exists(
             str(target_user.id),
             "🔇 Мут (Telegram)",
             f"Ограничен в правах в чате (выдал: {actor})",
+            chat_name,
         )
 
 async def main():
